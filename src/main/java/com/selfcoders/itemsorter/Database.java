@@ -1,265 +1,112 @@
 package com.selfcoders.itemsorter;
 
-import org.bukkit.Location;
-import org.bukkit.Material;
-import org.bukkit.entity.Player;
-import org.bukkit.plugin.java.JavaPlugin;
-
-import java.io.File;
+import java.nio.file.Path;
 import java.sql.*;
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.logging.Logger;
 
-class Database {
-    private final JavaPlugin plugin;
-    private final Connection connection;
-    private final int version;
-    private int migrationVersion = 0;
+// 仅启动时读库。运行中按坐标合并变更，单一写线程按批提交。
+final class Database implements AutoCloseable {
+    private final Connection db;
+    private final Logger log;
+    private final ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor(
+        Thread.ofPlatform().daemon().name("JiuJiuItem-SQLite").factory());
+    private final ConcurrentMap<Pos, Optional<Link>> pending = new ConcurrentHashMap<>();
 
-    Database(JavaPlugin plugin) throws Exception {
+    Database(Path file, Logger log) throws Exception {
+        this.log = log;
         Class.forName("org.sqlite.JDBC");
-
-        File dataFolder = plugin.getDataFolder();
-
-        if (!dataFolder.exists()) {
-            dataFolder.mkdir();
-        }
-
-        connection = DriverManager.getConnection("jdbc:sqlite:" + new File(dataFolder, "database.db").getAbsolutePath());
-        version = getVersion();
-        this.plugin = plugin;
-
-        initTable();
+        db = DriverManager.getConnection("jdbc:sqlite:" + file.toAbsolutePath());
+        try (Statement s = db.createStatement()) {
+            s.execute("PRAGMA busy_timeout=1500");
+            try (ResultSet r = s.executeQuery("PRAGMA user_version")) {
+                if (r.next() && r.getInt(1) > 6) throw new SQLException("数据库版本过高");
+            }
+            s.execute("CREATE TABLE IF NOT EXISTS links(id INTEGER PRIMARY KEY AUTOINCREMENT,uuid TEXT,player TEXT COLLATE NOCASE,name TEXT COLLATE NOCASE,type TEXT COLLATE NOCASE,`order` INTEGER,world TEXT,x INTEGER,y INTEGER,z INTEGER)");
+            s.execute("CREATE UNIQUE INDEX IF NOT EXISTS location ON links(world,x,y,z)");
+            s.execute("CREATE TABLE IF NOT EXISTS persistent_items(world TEXT,x INTEGER,y INTEGER,z INTEGER,material TEXT,PRIMARY KEY(world,x,y,z,material))");
+            s.execute("PRAGMA user_version=6");
+        } catch (SQLException e) { db.close(); throw e; }
+        writer.scheduleWithFixedDelay(this::flush, 250, 250, TimeUnit.MILLISECONDS);
     }
 
-    private void initTable() throws Exception {
-        executeMigration("Create links table", "CREATE TABLE IF NOT EXISTS `links`\n" +
-                "(\n" +
-                "    `id`     INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,\n" +
-                "    `uuid`   TEXT,\n" +
-                "    `player` TEXT COLLATE NOCASE,\n" +
-                "    `name`   TEXT COLLATE NOCASE,\n" +
-                "    `type`   TEXT COLLATE NOCASE,\n" +
-                "    `order`  INTEGER,\n" +
-                "    `world`  TEXT,\n" +
-                "    `x`      INTEGER,\n" +
-                "    `y`      INTEGER,\n" +
-                "    `z`      INTEGER\n" +
-                ")");
-
-        executeMigration("Create location index for links table", "CREATE UNIQUE INDEX `location` ON `links` (`world`, `x`, `y`, `z`)");
-        executeMigration("Create uuid index for links table", "CREATE INDEX `uuid` ON `links` (`uuid`)");
-        executeMigration("Create nameType index for links table", "CREATE INDEX `nameType` ON `links` (`name`, `type`)");
-        executeMigration("Create order index for links table", "CREATE INDEX `order` ON `links` (`order`)");
-        executeMigration("Create persistent_items table", "CREATE TABLE IF NOT EXISTS `persistent_items`\n" +
-                "(\n" +
-                "    `world`    TEXT,\n" +
-                "    `x`        INTEGER,\n" +
-                "    `y`        INTEGER,\n" +
-                "    `z`        INTEGER,\n" +
-                "    `material` TEXT,\n" +
-                "    PRIMARY KEY (`world`, `x`, `y`, `z`, `material`)\n" +
-                ")");
+    private static Pos key(ResultSet r) throws SQLException {
+        return new Pos(r.getString("world"),r.getInt("x"),r.getInt("y"),r.getInt("z"));
     }
 
-    private int getVersion() throws SQLException {
-        Statement statement = connection.createStatement();
-        ResultSet resultSet = statement.executeQuery("PRAGMA `user_version`");
-
-        return resultSet.next() ? resultSet.getInt(1) : 0;
-    }
-
-    private void executeMigration(String title, String statementString) throws SQLException {
-        int updateToVersion = ++migrationVersion;
-
-        if (version >= updateToVersion) {
-            return;
-        }
-
-        plugin.getLogger().info("Updating database to version " + updateToVersion + ": " + title);
-
-        Statement statement = connection.createStatement();
-        statement.execute(statementString);
-        statement.execute("PRAGMA `user_version` = " + updateToVersion);
-    }
-
-    void close() throws SQLException {
-        connection.close();
-    }
-
-    void addLocation(Player player, String name, String type, Location location, int order) throws SQLException {
-        PreparedStatement statement = connection.prepareStatement("INSERT INTO `links` (`uuid`, `player`, `name`, `type`, `order`, `world`, `x`, `y`, `z`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
-
-        statement.setString(1, player.getUniqueId().toString());
-        statement.setString(2, player.getName());
-        statement.setString(3, name);
-        statement.setString(4, type);
-        statement.setInt(5, order);
-        statement.setString(6, location.getWorld().getName());
-        statement.setInt(7, (int) location.getX());
-        statement.setInt(8, (int) location.getY());
-        statement.setInt(9, (int) location.getZ());
-
-        statement.executeUpdate();
-    }
-
-    void removeLocation(String player, String name, String type, Location location) throws SQLException {
-        PreparedStatement statement = connection.prepareStatement("DELETE FROM `links` WHERE `player` = ? AND `name` = ? AND `type` = ? AND `world` = ? AND `x` = ? AND `y` = ? AND `z` = ?");
-
-        statement.setString(1, player);
-        statement.setString(2, name);
-        statement.setString(3, type);
-        statement.setString(4, location.getWorld().getName());
-        statement.setInt(5, (int) location.getX());
-        statement.setInt(6, (int) location.getY());
-        statement.setInt(7, (int) location.getZ());
-
-        statement.executeUpdate();
-
-        removePersistentMaterials(location);
-    }
-
-    void removeSigns(String player, String name) throws SQLException {
-        PreparedStatement cleanup = connection.prepareStatement("DELETE FROM `persistent_items` WHERE EXISTS (SELECT 1 FROM `links` WHERE `links`.`player` = ? AND `links`.`name` = ? AND `links`.`world` = `persistent_items`.`world` AND `links`.`x` = `persistent_items`.`x` AND `links`.`y` = `persistent_items`.`y` AND `links`.`z` = `persistent_items`.`z`)");
-
-        cleanup.setString(1, player);
-        cleanup.setString(2, name);
-
-        cleanup.executeUpdate();
-
-        PreparedStatement statement = connection.prepareStatement("DELETE FROM `links` WHERE `player` = ? AND `name` = ?");
-
-        statement.setString(1, player);
-        statement.setString(2, name);
-
-        statement.executeUpdate();
-    }
-
-    Set<Material> getPersistentMaterials(Location location) throws SQLException {
-        PreparedStatement statement = connection.prepareStatement("SELECT `material` FROM `persistent_items` WHERE `world` = ? AND `x` = ? AND `y` = ? AND `z` = ?");
-
-        statement.setString(1, location.getWorld().getName());
-        statement.setInt(2, location.getBlockX());
-        statement.setInt(3, location.getBlockY());
-        statement.setInt(4, location.getBlockZ());
-
-        Set<Material> materials = new HashSet<>();
-
-        ResultSet result = statement.executeQuery();
-
-        while (result.next()) {
-            Material material = Material.matchMaterial(result.getString("material"));
-            if (material != null) {
-                materials.add(material);
+    List<Link> read() throws SQLException {
+        Map<Pos, Set<String>> memory = new HashMap<>();
+        List<Link> result = new ArrayList<>();
+        try (Statement s = db.createStatement()) {
+            try (ResultSet r = s.executeQuery("SELECT * FROM persistent_items")) {
+                while (r.next()) memory.computeIfAbsent(key(r), k -> new HashSet<>()).add(r.getString("material"));
+            }
+            try (ResultSet r = s.executeQuery("SELECT * FROM links ORDER BY id")) {
+                while (r.next()) {
+                    Pos p = key(r);
+                    result.add(new Link(p, UUID.fromString(r.getString("uuid")), r.getString("player"),
+                        r.getString("name"), "source".equalsIgnoreCase(r.getString("type")), r.getInt("order"),
+                        memory.getOrDefault(p,Set.of())));
+                }
             }
         }
-
-        return materials;
+        return result;
     }
 
-    void setPersistentMaterials(Location location, Set<Material> materials) throws SQLException {
-        removePersistentMaterials(location);
+    void mark(Pos pos, Link link) { pending.put(pos, Optional.ofNullable(link)); }
+    int backlog() { return pending.size(); }
+    private static void bind(PreparedStatement s, Pos p) throws SQLException {
+        s.setString(1,p.world()); s.setInt(2,p.x()); s.setInt(3,p.y()); s.setInt(4,p.z());
+    }
 
-        PreparedStatement statement = connection.prepareStatement("INSERT INTO `persistent_items` (`world`, `x`, `y`, `z`, `material`) VALUES (?, ?, ?, ?, ?)");
-
-        for (Material material : materials) {
-            statement.setString(1, location.getWorld().getName());
-            statement.setInt(2, location.getBlockX());
-            statement.setInt(3, location.getBlockY());
-            statement.setInt(4, location.getBlockZ());
-            statement.setString(5, material.name());
-
-            statement.executeUpdate();
+    boolean flush() {
+        if (pending.isEmpty()) return true;
+        Map<Pos,Optional<Link>> batch = new HashMap<>();
+        for (var e : pending.entrySet()) {
+            batch.put(e.getKey(),e.getValue());
+            if (batch.size() == 256) break;
+        }
+        try {
+            db.setAutoCommit(false);
+            try (var del = db.prepareStatement("DELETE FROM links WHERE world=? AND x=? AND y=? AND z=?");
+                 var clear = db.prepareStatement("DELETE FROM persistent_items WHERE world=? AND x=? AND y=? AND z=?");
+                 var add = db.prepareStatement("INSERT INTO links(world,x,y,z,uuid,player,name,type,`order`) VALUES(?,?,?,?,?,?,?,?,?)");
+                 var save = db.prepareStatement("INSERT INTO persistent_items(world,x,y,z,material) VALUES(?,?,?,?,?)")) {
+                for (var entry : batch.entrySet()) {
+                    Pos p = entry.getKey();
+                    bind(del,p); del.executeUpdate();
+                    bind(clear,p); clear.executeUpdate();
+                    Link l = entry.getValue().orElse(null);
+                    if (l == null) continue;
+                    bind(add,p);
+                    add.setString(5,l.owner().toString()); add.setString(6,l.player()); add.setString(7,l.name());
+                    add.setString(8,l.source() ? "source" : "target"); add.setInt(9,l.order()); add.executeUpdate();
+                    for (String m : l.memory()) {
+                        bind(save,p); save.setString(5,m); save.executeUpdate();
+                    }
+                }
+                db.commit();
+            } catch (SQLException e) { db.rollback(); throw e; }
+            finally { db.setAutoCommit(true); }
+            batch.forEach((pos,value) -> pending.remove(pos,value));
+            return true;
+        } catch (SQLException e) {
+            log.severe("保存分拣记录失败，将重试：" + e.getMessage());
+            return false;
         }
     }
 
-    void removePersistentMaterials(Location location) throws SQLException {
-        PreparedStatement statement = connection.prepareStatement("DELETE FROM `persistent_items` WHERE `world` = ? AND `x` = ? AND `y` = ? AND `z` = ?");
-
-        statement.setString(1, location.getWorld().getName());
-        statement.setInt(2, location.getBlockX());
-        statement.setInt(3, location.getBlockY());
-        statement.setInt(4, location.getBlockZ());
-
-        statement.executeUpdate();
-    }
-
-    List<String> getNames(Player player) throws SQLException {
-        PreparedStatement statement = connection.prepareStatement("SELECT `name` FROM `links` WHERE `uuid` = ? GROUP BY `name`");
-
-        statement.setString(1, player.getUniqueId().toString());
-
-        List<String> names = new ArrayList<>();
-
-        ResultSet result = statement.executeQuery();
-
-        while (result.next()) {
-            names.add(result.getString("name"));
-        }
-
-        return names;
-    }
-
-    List<Location> getLocations(Player player, String name, String type) throws SQLException {
-        PreparedStatement statement = connection.prepareStatement("SELECT `world`, `x`, `y`, `z` FROM `links` WHERE `uuid` = ? AND `name` = ? AND `type` = ? ORDER BY `order`");
-
-        statement.setString(1, player.getUniqueId().toString());
-        statement.setString(2, name);
-        statement.setString(3, type);
-
-        return getLocations(statement);
-    }
-
-    List<Location> getLocations(String player, String name, String type) throws SQLException {
-        PreparedStatement statement = connection.prepareStatement("SELECT `world`, `x`, `y`, `z` FROM `links` WHERE `player` = ? AND `name` = ? AND `type` = ? ORDER BY `order`");
-
-        statement.setString(1, player);
-        statement.setString(2, name);
-        statement.setString(3, type);
-
-        return getLocations(statement);
-    }
-
-    List<Location> getLocations(Player player, String name) throws SQLException {
-        PreparedStatement statement = connection.prepareStatement("SELECT `world`, `x`, `y`, `z` FROM `links` WHERE `uuid` = ? AND `name` = ? ORDER BY `order`");
-
-        statement.setString(1, player.getUniqueId().toString());
-        statement.setString(2, name);
-
-        return getLocations(statement);
-    }
-
-    List<Location> getLocations(String player, String name) throws SQLException {
-        PreparedStatement statement = connection.prepareStatement("SELECT `world`, `x`, `y`, `z` FROM `links` WHERE `player` = ? AND `name` = ? ORDER BY `order`");
-
-        statement.setString(1, player);
-        statement.setString(2, name);
-
-        return getLocations(statement);
-    }
-
-    List<Location> getLocations() throws SQLException {
-        PreparedStatement statement = connection.prepareStatement("SELECT `world`, `x`, `y`, `z` FROM `links`");
-
-        return getLocations(statement);
-    }
-
-    List<Location> getLocations(PreparedStatement statement) throws SQLException {
-        List<Location> locations = new ArrayList<>();
-
-        ResultSet result = statement.executeQuery();
-
-        while (result.next()) {
-            String world = result.getString("world");
-            int x = result.getInt("x");
-            int y = result.getInt("y");
-            int z = result.getInt("z");
-
-            locations.add(new Location(plugin.getServer().getWorld(world), x, y, z));
-        }
-
-        return locations;
+    public void close() {
+        writer.execute(() -> {
+            try (db) {
+                while (!pending.isEmpty() && flush()) { }
+                if (!pending.isEmpty()) log.severe("尚未写入的分拣记录：" + pending.size());
+            } catch (SQLException e) { log.severe("关闭数据库失败：" + e.getMessage()); }
+        });
+        writer.shutdown();
+        try {
+            if (!writer.awaitTermination(8, TimeUnit.SECONDS)) log.severe("等待数据库关闭超时");
+        } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
     }
 }

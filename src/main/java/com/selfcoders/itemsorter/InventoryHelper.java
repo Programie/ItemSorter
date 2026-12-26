@@ -1,317 +1,142 @@
 package com.selfcoders.itemsorter;
 
-import com.selfcoders.bukkitlibrary.LocationUtils;
-import org.bukkit.Location;
-import org.bukkit.Material;
-import org.bukkit.block.*;
-import org.bukkit.inventory.Inventory;
-import org.bukkit.inventory.InventoryHolder;
-import org.bukkit.inventory.ItemStack;
-
-import java.sql.SQLException;
 import java.util.*;
+import org.bukkit.block.*;
+import org.bukkit.block.data.type.WallSign;
+import org.bukkit.inventory.*;
+import org.bukkit.Material;
+import org.bukkit.Tag;
 
-public class InventoryHelper {
+final class InventoryHelper {
+    static final BlockFace[] SIDES = {BlockFace.NORTH,BlockFace.SOUTH,BlockFace.WEST,BlockFace.EAST,BlockFace.UP,BlockFace.DOWN};
     private final ItemSorter plugin;
-    private final boolean allowCrossWorldConnections;
-    private final int maxDistance;
-    private final boolean allowMultiChests;
-    private final int maxMultiChestsBlocks;
-    private final boolean transferSingleItemPerInterval;
+    private final boolean single, cross, multi;
+    private final int distance, limit;
 
-    InventoryHelper(ItemSorter plugin, boolean allowCrossWorldConnections, int maxDistance, boolean allowMultiChests, int maxMultiChestsBlocks, boolean transferSingleItemPerInterval) {
+    InventoryHelper(ItemSorter plugin) {
         this.plugin = plugin;
-        this.allowCrossWorldConnections = allowCrossWorldConnections;
-        this.maxDistance = maxDistance;
-        this.allowMultiChests = allowMultiChests;
-        this.maxMultiChestsBlocks = maxMultiChestsBlocks;
-        this.transferSingleItemPerInterval = transferSingleItemPerInterval;
+        var c = plugin.getConfig();
+        single = c.getBoolean("transfer-single-item-per-interval",true);
+        cross = !plugin.tasks.folia && c.getBoolean("allow-cross-world-connections");
+        multi = c.getBoolean("allow-multi-chests",true);
+        distance = c.getInt("max-distance",100);
+        int max = c.getInt("max-multi-chests-blocks",32);
+        limit = max <= 0 ? 256 : Math.min(256,max);
     }
 
-    List<Inventory> getInventories(List<Location> locations) {
-        List<Inventory> inventories = new ArrayList<>();
-
-        for (Location location : locations) {
-            Inventory inventory = getInventoryForLocation(location);
-            if (inventory == null) {
-                continue;
-            }
-
-            inventories.add(inventory);
+    Block adjacent(Block b, BlockFace f) {
+        return plugin.tasks.block(new Pos(b.getWorld().getName(),b.getX()+f.getModX(),b.getY()+f.getModY(),b.getZ()+f.getModZ()));
+    }
+    Block attached(Block sign) {
+        if (!(sign.getBlockData() instanceof WallSign wall)) return null;
+        return adjacent(sign,wall.getFacing().getOppositeFace());
+    }
+    Inventory inventory(Block b) {
+        if (b == null || !(b.getState(false) instanceof Container c)) return null;
+        if (b.getBlockData() instanceof org.bukkit.block.data.type.Chest chest
+            && chest.getType() != org.bukkit.block.data.type.Chest.Type.SINGLE) {
+            BlockFace facing = chest.getFacing();
+            // 双箱的两半必须同时可访问。
+            BlockFace side = switch(facing) {
+                case NORTH -> BlockFace.EAST;
+                case EAST -> BlockFace.SOUTH;
+                case SOUTH -> BlockFace.WEST;
+                default -> BlockFace.NORTH;
+            };
+            if (adjacent(b,chest.getType() == org.bukkit.block.data.type.Chest.Type.LEFT
+                    ? side : side.getOppositeFace()) == null) return null;
         }
-
-        return inventories;
+        return c.getInventory();
     }
 
-    Map<Material, List<Inventory>> getInventoriesForPerType(List<Location> signLocations) {
-        Map<Material, List<Inventory>> inventories = new HashMap<>();
+    private SignData check(Link link, Block b) {
+        if (b == null) return null;
+        if (b.getState(false) instanceof Sign sign) {
+            SignData data = new SignData(sign);
+            if (data.matches(link)) return data;
+        }
+        plugin.index.remove(link);
+        return null;
+    }
 
-        for (Location signLocation : signLocations) {
-            Block signBlock = signLocation.getBlock();
+    void learn(Link link, Inventory inv) {
+        if (inv == null || link.source()) return;
+        Set<String> remembered = null;
+        for (ItemStack stack : inv.getStorageContents()) {
+            if (stack == null || stack.isEmpty() || link.memory().contains(stack.getType().name())) continue;
+            if (remembered == null) remembered = new HashSet<>(link.memory());
+            remembered.add(stack.getType().name());
+        }
+        if (remembered != null) plugin.index.remember(link,remembered);
+    }
 
-            Sign sign = SignHelper.getSignFromBlock(signBlock);
-            if (sign == null) {
-                continue;
-            }
-
-            Block attachedToBlock = SignHelper.getBlockFromSign(signBlock);
-            if (attachedToBlock == null) {
-                continue;
-            }
-
-            Inventory inventory = getInventoryForBlock(attachedToBlock);
-            if (inventory == null) {
-                continue;
-            }
-
-            List<Inventory> blockInventories = new ArrayList<>();
-            blockInventories.add(inventory);
-
-            if (allowMultiChests) {
-                SignData signData = new SignData(sign);
-                if (signData.multiChests) {
-                    List<Inventory> connectedInventories = getConnectedInventories(inventory);
-                    if (connectedInventories != null) {
-                        blockInventories.addAll(connectedInventories);
+    boolean transfer(Link source) {
+        Block sign = plugin.tasks.block(source.pos());
+        if (check(source,sign) == null) return false;
+        Block origin = attached(sign);
+        Inventory from = inventory(origin);
+        if (from == null || from.isEmpty()) return false;
+        Pos start = Pos.of(origin);
+        ItemStack[] items = from.getStorageContents();
+        Set<Inventory> visited = new HashSet<>();
+        visited.add(from);
+        for (Link target : plugin.index.group(source)) {
+            if (target.source() || plugin.index.get(target.pos()) != target || !start.near(target.pos(),cross,distance > 0 && distance<Integer.MAX_VALUE ? distance+1 : distance)) continue;
+            Block marker = plugin.tasks.block(target.pos());
+            SignData data = check(target,marker);
+            if (data == null) continue;
+            Block root = attached(marker);
+            if (root == null || !(root.getState(false) instanceof Container)) continue;
+            Set<Block> seen = new HashSet<>();
+            Deque<Block> todo = new ArrayDeque<>();
+            todo.add(root); seen.add(root);
+            while (!todo.isEmpty()) {
+                Block b = todo.removeFirst();
+                if (multi && data.multi) {
+                    for (BlockFace side : SIDES) {
+                        if (seen.size() >= limit) break;
+                        Block next = adjacent(b,side);
+                        if (next != null && next.getType() == root.getType() && seen.add(next)) todo.addLast(next);
                     }
                 }
-            }
-
-            SignData targetSignData = new SignData(sign);
-            if (targetSignData.persistent) {
-                try {
-                    Set<Material> persistentMaterials = plugin.getDatabase().getPersistentMaterials(signLocation);
-
-                    for (Inventory blockInventory : blockInventories) {
-                        for (Material material : persistentMaterials) {
-                            List<Inventory> list = inventories.computeIfAbsent(material, key -> new ArrayList<>());
-                            if (!list.contains(blockInventory)) {
-                                list.add(blockInventory);
-                            }
-                        }
-                    }
-                } catch (SQLException exception) {
-                    plugin.getLogger().severe("Unable to get persistent items from database: " + exception.getMessage());
+                if (!start.near(Pos.of(b),cross,distance)) continue;
+                Inventory to = inventory(b);
+                if (to == null || Objects.equals(from.getLocation(),to.getLocation()) || !visited.add(to)) continue;
+                Set<Material> types = EnumSet.noneOf(Material.class);
+                for (ItemStack stack : to.getStorageContents()) {
+                    if (stack != null && !stack.isEmpty()) types.add(stack.getType());
                 }
-            }
-
-            for (Inventory blockInventory : blockInventories) {
-                for (ItemStack stack : blockInventory.getContents()) {
-                    if (stack == null) {
-                        continue;
-                    }
-
-                    List<Inventory> list = inventories.computeIfAbsent(stack.getType(), key -> new ArrayList<>());
-                    if (!list.contains(blockInventory)) {
-                        list.add(blockInventory);
-                    }
+                if (data.persistent && b.equals(root)) learn(target,to);
+                for (int i=0;i<items.length;i++) {
+                    ItemStack item = items[i];
+                    if (item == null || item.isEmpty()) continue;
+                    if (!types.contains(item.getType()) && !(data.persistent && target.memory().contains(item.getType().name()))) continue;
+                    if (b.getState(false) instanceof ShulkerBox && Tag.SHULKER_BOXES.isTagged(item.getType())) continue;
+                    if (plugin.index.get(source.pos()) != source) return false;
+                    Link current = plugin.index.get(target.pos());
+                    if (current == null || !current.group().equals(source.group()) || current.source()) break;
+                    if (move(from,i,to,single)) return true;
                 }
             }
         }
-
-        return inventories;
-    }
-
-    static Inventory getInventoryForBlock(Block block) {
-        BlockState blockState = block.getState();
-        if (!(blockState instanceof Container)) {
-            return null;
-        }
-
-        Container container = (Container) blockState;
-        return container.getInventory();
-    }
-
-    static Inventory getInventoryForLocation(Location location) {
-        return getInventoryForBlock(location.getBlock());
-    }
-
-    void moveInventoryContentsToTargets(Inventory inventory, List<Location> targetSignLocations) {
-        Container sourceContainer = getContainerFromInventory(inventory);
-        if (sourceContainer == null) {
-            return;
-        }
-
-        Location sourceLocation = sourceContainer.getLocation();
-
-        Map<Material, List<Inventory>> targetInventories = getInventoriesForPerType(targetSignLocations);
-
-        for (ItemStack stack : inventory.getContents()) {
-            if (stack == null) {
-                continue;
-            }
-
-            List<Inventory> targetInventoriesForType = targetInventories.get(stack.getType());
-            if (targetInventoriesForType == null) {
-                continue;
-            }
-
-            targetInventoriesForType = filterInventoriesByDistance(sourceLocation, targetInventoriesForType);
-
-            plugin.addItemTransfer(stack, inventory, targetInventoriesForType);
-        }
-    }
-
-    boolean moveItemToInventories(ItemStack itemStack, Inventory sourceInventory, List<Inventory> targetInventories) {
-        ItemStack addStack = itemStack.clone();
-
-        // Only transfer a single item if true
-        // Otherwise, transfer the whole stack
-        if (this.transferSingleItemPerInterval) {
-            addStack.setAmount(1);
-        }
-
-        // Clone item stack as it might be modified by Inventory.addItem()
-        ItemStack removeStack = addStack.clone();
-
-        for (Inventory targetInventory : targetInventories) {
-            if (targetInventory.getHolder() == null) {
-                continue;
-            }
-
-            Map<Integer, ItemStack> remainingItems = targetInventory.addItem(addStack);
-
-            // Item moved successfully?
-            if (remainingItems.isEmpty() || remainingItems.get(0).getAmount() == 0) {
-                sourceInventory.removeItem(removeStack);
-                return true;
-            }
-        }
-
         return false;
     }
 
-    List<Inventory> filterInventoriesByDistance(Location sourceLocation, List<Inventory> targetInventories) {
-        List<Inventory> inventories = new ArrayList<>();
-
-        for (Inventory targetInventory : targetInventories) {
-            Container targetContainer = getContainerFromInventory(targetInventory);
-            if (targetContainer == null) {
-                continue;
-            }
-            Location targetLocation = targetContainer.getLocation();
-            boolean isSameWorld = targetLocation.getWorld() == sourceLocation.getWorld();
-
-            if (!allowCrossWorldConnections && !isSameWorld) {
-                continue;
-            }
-
-            if (maxDistance > 0) {
-                Integer distance = LocationUtils.getDistance(sourceLocation, targetLocation);
-                if (distance == null || distance > maxDistance) {
-                    continue;
-                }
-            }
-
-            inventories.add(targetInventory);
-        }
-
-        return inventories;
-    }
-
-    Container getContainerFromInventory(Inventory inventory) {
-        InventoryHolder inventoryHolder = inventory.getHolder();
-
-        if (inventoryHolder instanceof Container) {
-            return (Container) inventoryHolder;
-        }
-
-        // Double chests are a bit special...
-        if (inventoryHolder instanceof DoubleChest) {
-            InventoryHolder leftSide = ((DoubleChest) inventoryHolder).getLeftSide();
-            if (leftSide instanceof Container) {
-                return (Container) leftSide;
-            }
-
-            InventoryHolder rightSide = ((DoubleChest) inventoryHolder).getRightSide();
-            if (rightSide instanceof Container) {
-                return (Container) rightSide;
-            }
-        }
-
-        return null;
-    }
-
-    List<Inventory> getConnectedInventories(Inventory inventory) {
-        InventoryHolder inventoryHolder = inventory.getHolder();
-
-        if (inventoryHolder instanceof Container) {
-            return getConnectedInventories((Container) inventoryHolder);
-        }
-
-        // Double chests are a bit special...
-        if (inventoryHolder instanceof DoubleChest) {
-            InventoryHolder leftSide = ((DoubleChest) inventoryHolder).getLeftSide();
-            if (leftSide instanceof Container) {
-                return getConnectedInventories((Container) leftSide);
-            }
-
-            InventoryHolder rightSide = ((DoubleChest) inventoryHolder).getRightSide();
-            if (rightSide instanceof Container) {
-                return getConnectedInventories((Container) rightSide);
-            }
-        }
-
-        return null;
-    }
-
-    List<Inventory> getConnectedInventories(Container container) {
-        List<Inventory> connectedInventories = new ArrayList<>();
-        Set<Block> connectedBlocks = BlockHelper.getConnectedBlocks(container.getBlock(), maxMultiChestsBlocks);
-
-        for (Block block : connectedBlocks) {
-            BlockState blockState = block.getState();
-
-            if (blockState instanceof Container) {
-                connectedInventories.add(((Container) blockState).getInventory());
-            }
-        }
-
-        return connectedInventories;
-    }
-
-    void updateInventoryForSource(SignData signData, Inventory inventory) {
-        List<Location> targetLocations;
-
-        try {
-            targetLocations = plugin.getDatabase().getLocations(signData.player, signData.name, SignHelper.TYPE_TARGET);
-        } catch (SQLException exception) {
-            plugin.getLogger().severe("Unable to get locations from database: " + exception.getMessage());
-            return;
-        }
-
-        moveInventoryContentsToTargets(inventory, targetLocations);
-    }
-
-    void updateInventoryForTarget(SignData signData) {
-        List<Location> sourceLocations;
-        List<Location> targetLocations;
-
-        try {
-            sourceLocations = SignHelper.getBlockLocationsFromSignLocations(plugin.getDatabase().getLocations(signData.player, signData.name, SignHelper.TYPE_SOURCE));
-            targetLocations = plugin.getDatabase().getLocations(signData.player, signData.name, SignHelper.TYPE_TARGET);
-        } catch (SQLException exception) {
-            plugin.getLogger().severe("Unable to get locations from database: " + exception.getMessage());
-            return;
-        }
-
-        List<Inventory> inventories = getInventories(sourceLocations);
-
-        for (Inventory inventory : inventories) {
-            moveInventoryContentsToTargets(inventory, targetLocations);
-        }
-    }
-
-    void updateInventory(Inventory inventory) {
-        SignData signData = SignHelper.getSignDataForInventory(inventory);
-        if (signData == null) {
-            return;
-        }
-
-        if (signData.isSource()) {
-            updateInventoryForSource(signData, inventory);
-        } else if (signData.isTarget()) {
-            updateInventoryForTarget(signData);
-        }
+    // 在同一区域的一次回调内完成，入箱参数和原格分离，仅扣除实际收到的数量。
+    static boolean move(Inventory from,int slot,Inventory to,boolean single) {
+        if (from == to || from.equals(to)) return false;
+        ItemStack original = from.getItem(slot);
+        if (original == null || original.isEmpty()) return false;
+        int count = original.getAmount();
+        int ask = single ? 1 : count;
+        ItemStack offer = original.clone();
+        offer.setAmount(ask);
+        ItemStack leftover = to.addItem(offer).get(0);
+        int sent = ask - (leftover == null ? 0 : leftover.getAmount());
+        if (sent <= 0) return false;
+        ItemStack rest = original.clone();
+        rest.setAmount(count-sent);
+        from.setItem(slot,sent == count ? null : rest);
+        return true;
     }
 }

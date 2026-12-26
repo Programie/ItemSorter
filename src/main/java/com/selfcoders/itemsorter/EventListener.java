@@ -1,494 +1,125 @@
 package com.selfcoders.itemsorter;
 
-import com.selfcoders.bukkitlibrary.LocationUtils;
-import org.bukkit.*;
+import java.util.*;
 import org.bukkit.block.*;
-import org.bukkit.block.data.BlockData;
-import org.bukkit.block.data.type.WallSign;
+import org.bukkit.block.sign.Side;
 import org.bukkit.entity.Player;
-import org.bukkit.event.EventHandler;
-import org.bukkit.event.Listener;
+import org.bukkit.event.*;
 import org.bukkit.event.block.*;
 import org.bukkit.event.entity.EntityExplodeEvent;
-import org.bukkit.event.inventory.*;
+import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
-import org.bukkit.event.world.ChunkLoadEvent;
-import org.bukkit.inventory.Inventory;
-import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.*;
 
-import java.sql.SQLException;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-
-public class EventListener implements Listener {
+final class EventListener implements Listener {
     private final ItemSorter plugin;
-    private final InventoryHelper inventoryHelper;
-    private final boolean allowCrossWorldConnections;
-    private final int maxDistance;
-    private final int maxNamesPerPlayer;
-    private final int maxSignsPerName;
-
-    public EventListener(ItemSorter plugin, InventoryHelper inventoryHelper, boolean allowCrossWorldConnections, int maxDistance, int maxNamesPerPlayer, int maxSignsPerName) {
+    private final int maxNames,maxSigns;
+    EventListener(ItemSorter plugin) {
         this.plugin = plugin;
-        this.inventoryHelper = inventoryHelper;
-        this.allowCrossWorldConnections = allowCrossWorldConnections;
-        this.maxDistance = maxDistance;
-        this.maxNamesPerPlayer = maxNamesPerPlayer;
-        this.maxSignsPerName = maxSignsPerName;
+        maxNames = plugin.getConfig().getInt("max-names-per-player",32);
+        maxSigns = plugin.getConfig().getInt("max-signs-per-name",64);
     }
 
-    @EventHandler
-    public void onSignChange(SignChangeEvent event) {
-        Player player = event.getPlayer();
-        Block block = event.getBlock();
-        BlockData blockData = block.getBlockData();
-        SignData signData = new SignData(event.getLines());
+    private void reject(SignChangeEvent event,String why) {
+        event.setCancelled(true);
+        event.getPlayer().sendMessage("§c分拣牌设置失败 · " + why);
+    }
 
-        if (!signData.isItemSorterSign()) {
-            return;
+    @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true)
+    public void write(SignChangeEvent e) {
+        SignData d = new SignData(e.getLines());
+        if (plugin.index.get(Pos.of(e.getBlock())) != null) { reject(e,"请先拆除旧牌"); return; }
+        if (!d.source && !d.target) return;
+        Player p = e.getPlayer();
+        if (!p.hasPermission("itemsorter.create") || (d.persistent && !p.hasPermission("itemsorter.persistent"))) {
+            reject(e,"没有创建此分拣牌的权限"); return;
         }
-
-        if (!player.hasPermission("itemsorter.create")) {
-            player.sendMessage(ChatColor.RED + "You do not have the required permissions to create ItemSorter signs!");
-            event.setCancelled(true);
-            return;
+        if (e.getSide()!=Side.FRONT || plugin.inventory.inventory(plugin.inventory.attached(e.getBlock()))==null) {
+            reject(e,"请把普通墙牌贴在容器侧面，在正面填写"); return;
         }
+        if (d.name.isBlank()) { reject(e,"请在第二行填写分组名"); return; }
+        e.setLine(0,d.source ? "§3[投料箱]" : "§2[储存箱]");
+        e.setLine(1,d.name);
+        e.setLine(2,p.getName());
+    }
 
-        if (!(blockData instanceof WallSign)) {
-            player.sendMessage(ChatColor.RED + "An ItemSorter sign must be attached to an inventory block (i.e. chest or hopper)!");
-            event.setCancelled(true);
-            return;
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void register(SignChangeEvent e) {
+        SignData d = new SignData(e.getLines());
+        if (!d.source && !d.target) return;
+        Player p = e.getPlayer();
+        Link link = new Link(Pos.of(e.getBlock()),p.getUniqueId(),p.getName(),d.name,d.source,d.order,Set.of());
+        String error = plugin.index.create(link,maxNames,maxSigns);
+        if (error != null) { p.sendMessage("§c未绑定 · "+error+"，请拆牌后重试"); return; }
+        if (d.persistent) plugin.inventory.learn(link,plugin.inventory.inventory(plugin.inventory.attached(e.getBlock())));
+        p.sendMessage("§b啾啾分拣 §8· §f"+d.name+" §a已绑定"+(d.source?"投料箱":"储存箱")+" §7共 "+plugin.index.group(link).size()+" 张牌");
+    }
+
+    private List<Link> affected(Block b) {
+        List<Link> result = new ArrayList<>();
+        Link direct = plugin.index.get(Pos.of(b));
+        if (direct != null) result.add(direct);
+        if (plugin.index.size()==0 || !b.getType().isBlock()) return result;
+        for (BlockFace side : InventoryHelper.SIDES) {
+            if (side.getModY()!=0) continue;
+            Pos pos = new Pos(b.getWorld().getName(),b.getX()+side.getModX(),b.getY(),b.getZ()+side.getModZ());
+            Link l = plugin.index.get(pos);
+            if (l == null) continue;
+            Block marker = plugin.tasks.block(pos);
+            if (marker != null && b.equals(plugin.inventory.attached(marker))) result.add(l);
         }
+        return result;
+    }
 
-        WallSign sign = (WallSign) blockData;
-        Block attachedToBlock = block.getRelative(sign.getFacing().getOppositeFace());
-        BlockState attachedToBlockState = attachedToBlock.getState();
-        if (!(attachedToBlockState instanceof Container)) {
-            player.sendMessage(ChatColor.RED + "An ItemSorter sign must be attached to an inventory block (i.e. chest or hopper)!");
-            event.setCancelled(true);
-            return;
-        }
-
-        if (!signData.checkName()) {
-            player.sendMessage(ChatColor.RED + "No name specified on the second line!");
-            event.setCancelled(true);
-            return;
-        }
-
-        if (signData.isSource()) {
-            event.setLine(0, ChatColor.BLUE + SignHelper.TAG_SOURCE);
-        } else if (signData.isTarget()) {
-            event.setLine(0, ChatColor.BLUE + SignHelper.TAG_TARGET);
-        } else {
-            player.sendMessage(ChatColor.RED + "First line must be either [ItemSource] or [ItemTarget]!");
-            event.setCancelled(true);
-            return;
-        }
-
-        event.setLine(2, player.getName());
-
-        // Ensure name of player is not modified
-        signData.player = player.getName();
-
-        String type;
-        if (signData.isSource()) {
-            type = SignHelper.TYPE_SOURCE;
-        } else if (signData.isTarget()) {
-            type = SignHelper.TYPE_TARGET;
-        } else {
-            return;
-        }
-
-        Location signLocation = block.getLocation();
-
-        if (maxNamesPerPlayer > 0) {
-            try {
-                List<String> usedNames = plugin.getDatabase().getNames(player);
-
-                int usedNamesCount = 0;
-                for (String usedName : usedNames) {
-                    if (usedName.equalsIgnoreCase(signData.name)) {
-                        continue;
-                    }
-
-                    usedNamesCount++;
-                }
-
-                if (usedNamesCount >= maxNamesPerPlayer) {
-                    player.sendMessage(ChatColor.RED + "You've reached the maximum number of different sign names (" + maxNamesPerPlayer + ")!");
-                    event.setCancelled(true);
-                    return;
-                }
-            } catch (SQLException exception) {
-                plugin.getLogger().severe("Unable to count names in database: " + exception.getMessage());
-                player.sendMessage(ChatColor.RED + "An error occurred while adding the sign!");
-                event.setCancelled(true);
+    @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true)
+    public void protect(BlockBreakEvent e) {
+        Player p = e.getPlayer();
+        if (p.hasPermission("itemsorter.destroyAny")) return;
+        for (Link l : affected(e.getBlock())) {
+            if (!l.owner().equals(p.getUniqueId()) || !p.hasPermission("itemsorter.create")) {
+                e.setCancelled(true);
+                p.sendMessage("§c你没有权限拆除这组分拣牌或容器");
                 return;
             }
         }
+    }
 
-        if (maxSignsPerName > 0) {
-            try {
-                int usedSigns = plugin.getDatabase().getLocations(player, signData.name).size();
-                if (usedSigns >= maxSignsPerName) {
-                    player.sendMessage(ChatColor.RED + "You've reached the maximum number of signs for '" + signData.name + "' (" + maxSignsPerName + ")!");
-                    event.setCancelled(true);
-                    return;
-                }
-            } catch (SQLException exception) {
-                plugin.getLogger().severe("Unable to count signs in database: " + exception.getMessage());
-                player.sendMessage(ChatColor.RED + "An error occurred while adding the sign!");
-                event.setCancelled(true);
-                return;
-            }
-        }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void broken(BlockBreakEvent e) { affected(e.getBlock()).forEach(plugin.index::remove); }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void explode(EntityExplodeEvent e) { for (Block b : e.blockList()) affected(b).forEach(plugin.index::remove); }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void explode(BlockExplodeEvent e) { for (Block b : e.blockList()) affected(b).forEach(plugin.index::remove); }
 
-        try {
-            plugin.getDatabase().addLocation(player, signData.name, type, signLocation, signData.order);
-        } catch (SQLException exception) {
-            plugin.getLogger().severe("Unable to add location to database: " + exception.getMessage());
-            player.sendMessage(ChatColor.RED + "An error occurred while adding the sign!");
-            event.setCancelled(true);
-            return;
-        }
-
-        plugin.addSignLocation(signLocation);
-
-        player.sendMessage(ChatColor.GREEN + "ItemSorter sign placed successfully.");
-
-        try {
-            List<Location> otherLocations = plugin.getDatabase().getLocations(player, signData.name, signData.isSource() ? SignHelper.TYPE_TARGET : SignHelper.TYPE_SOURCE);
-            int reachableLocations = 0;
-            int totalLocations = otherLocations.size();
-
-            for (Location otherLocation : otherLocations) {
-                Integer distance = LocationUtils.getDistance(signLocation, otherLocation);
-
-                if (allowCrossWorldConnections && distance == null) {
-                    reachableLocations++;
-                    continue;
-                }
-
-                if (maxDistance == 0 && distance != null) {
-                    reachableLocations++;
-                    continue;
-                }
-
-                if (distance != null && distance <= maxDistance) {
-                    reachableLocations++;
-                }
-            }
-
-            if (totalLocations > 0) {
-                if (reachableLocations == 0) {
-                    player.sendMessage(ChatColor.RED + "This chest is out of range of any other chest!");
-                } else if (reachableLocations < totalLocations) {
-                    player.sendMessage(ChatColor.YELLOW + "This chest is now connected to " + totalLocations + " other chests but only " + reachableLocations + " are reachable.");
-                } else {
-                    player.sendMessage(ChatColor.GREEN + "This chest is now connected to " + totalLocations + " other chests.");
-                }
-            } else {
-                player.sendMessage(ChatColor.GREEN + "This chest is not connected to any other chest.");
-            }
-        } catch (SQLException exception) {
-            plugin.getLogger().severe("Unable to get locations from database: " + exception.getMessage());
-        }
-
-        Container containerBlock = (Container) attachedToBlockState;
-        if (signData.isTarget() && signData.persistent) {
-            Bukkit.getScheduler().scheduleSyncDelayedTask(plugin, () -> updatePersistentItems(containerBlock.getInventory()), 1L);
-        }
-        Bukkit.getScheduler().scheduleSyncDelayedTask(plugin, () -> inventoryHelper.updateInventory(containerBlock.getInventory()), 1L);
+    @EventHandler
+    public void info(PlayerInteractEvent e) {
+        if (e.getHand()!=EquipmentSlot.HAND || e.getClickedBlock()==null) return;
+        Link l = plugin.index.get(Pos.of(e.getClickedBlock()));
+        if (l == null) return;
+        if (e.getAction()==Action.RIGHT_CLICK_BLOCK) e.setUseInteractedBlock(Event.Result.DENY);
+        var group = plugin.index.group(l);
+        long sources = group.stream().filter(Link::source).count();
+        e.getPlayer().sendMessage("§b啾啾分拣 §8· §f"+l.name()+" §7归属 "+l.player()+"\n§6投料箱 "+sources+
+            " §a储存箱 "+(group.size()-sources)+" §7顺序 "+l.order()+" §7仅处理已加载的可达容器");
+        if (!l.memory().isEmpty() && CommandHandler.owner(e.getPlayer(),l)) CommandHandler.show(e.getPlayer(),l);
     }
 
     @EventHandler
-    public void onBlockBreak(BlockBreakEvent event) {
-        Player player = event.getPlayer();
-        Block block = event.getBlock();
-        Material blockType = block.getType();
-        Sign signBlock;
-
-        if (Tag.SIGNS.isTagged(blockType)) {
-            // Is a sign
-            signBlock = SignHelper.getSignFromBlock(block);
-        } else {
-            // Is a block which might has a sign attached to it
-            signBlock = SignHelper.getSignAttachedToBlock(block);
-        }
-
-        if (signBlock == null) {
-            return;
-        }
-
-        if (!player.hasPermission("itemsorter.create") && !player.hasPermission("itemsorter.destroyAny")) {
-            player.sendMessage(ChatColor.RED + "You do not have the required permissions to destroy ItemSorter signs!");
-            event.setCancelled(true);
-            return;
-        }
-
-        SignData signData = new SignData(signBlock);
-
-        if (!player.hasPermission("itemsorter.destroyAny")) {
-            Player signOwner = plugin.getServer().getPlayer(signData.player);
-            if (signOwner != null && signOwner.getUniqueId() != player.getUniqueId()) {
-                player.sendMessage(ChatColor.RED + "You can only destroy your own ItemSorter signs!");
-                event.setCancelled(true);
-                return;
-            }
-        }
-
-        String type;
-        if (signData.isSource()) {
-            type = SignHelper.TYPE_SOURCE;
-        } else if (signData.isTarget()) {
-            type = SignHelper.TYPE_TARGET;
-        } else {
-            return;
-        }
-
-        try {
-            plugin.getDatabase().removeLocation(signData.player, signData.name, type, signBlock.getLocation());
-        } catch (SQLException exception) {
-            plugin.getLogger().severe("Unable to remove location from database: " + exception.getMessage());
-            player.sendMessage(ChatColor.RED + "An error occurred while removing the sign!");
-            event.setCancelled(true);
-            return;
-        }
-
-        plugin.removeSignLocation(signBlock.getLocation());
-
-        player.sendMessage(ChatColor.GREEN + "ItemSorter sign removed successfully.");
-
-        try {
-            int totalLocations = plugin.getDatabase().getLocations(player, signData.name).size();
-            player.sendMessage(ChatColor.GREEN + "You own " + totalLocations + " other chests with the same name.");
-        } catch (SQLException exception) {
-            plugin.getLogger().severe("Unable to get locations from database: " + exception.getMessage());
-        }
+    public void close(InventoryCloseEvent e) {
+        if (plugin.index.size()==0 || e.getInventory().getLocation()==null) return;
+        InventoryHolder h = e.getInventory().getHolder(false);
+        if (h instanceof DoubleChest doubleChest) {
+            learn(doubleChest.getLeftSide(false)); learn(doubleChest.getRightSide(false));
+        } else learn(h);
     }
-
-    @EventHandler
-    public void onEntityExplode(EntityExplodeEvent event) {
-        Material blockType;
-        Sign signBlock;
-
-        for (Block block : event.blockList()) {
-            blockType = block.getType();
-
-            if (Tag.SIGNS.isTagged(blockType)) {
-                // Is a sign
-                signBlock = SignHelper.getSignFromBlock(block);
-            } else {
-                // Is a block which might has a sign attached to it
-                signBlock = SignHelper.getSignAttachedToBlock(block);
-            }
-
-            if (signBlock == null) {
-                continue;
-            }
-
-            SignData signData = new SignData(signBlock);
-
-            String type;
-            if (signData.isSource()) {
-                type = SignHelper.TYPE_SOURCE;
-            } else if (signData.isTarget()) {
-                type = SignHelper.TYPE_TARGET;
-            } else {
-                return;
-            }
-
-            try {
-                plugin.getDatabase().removeLocation(signData.player, signData.name, type, signBlock.getLocation());
-            } catch (SQLException exception) {
-                plugin.getLogger().severe("Unable to remove location from database: " + exception.getMessage());
-            }
-
-            plugin.removeSignLocation(signBlock.getLocation());
-        }
-    }
-
-    @EventHandler
-    public void onPlayerInteractEvent(PlayerInteractEvent event) {
-        Block block = event.getClickedBlock();
-        if (block == null) {
-            return;
-        }
-
-        Material blockType = block.getType();
-        if (!Tag.SIGNS.isTagged(blockType)) {
-            return;
-        }
-
-        Sign signBlock = SignHelper.getSignFromBlock(block);
-        if (signBlock == null) {
-            return;
-        }
-
-        SignData signData = new SignData(signBlock);
-        if (!signData.isItemSorterSign()) {
-            return;
-        }
-
-        // Sign should not be editable
-        // Probably better to set this while creating the sign instead of while interacting with it
-        if (!signBlock.isWaxed()) {
-            signBlock.setWaxed(true);
-            signBlock.update();
-        }
-
-        Location signLocation = signBlock.getLocation();
-        List<Location> sourceLocations = null;
-        List<Location> targetLocations = null;
-
-        try {
-            sourceLocations = plugin.getDatabase().getLocations(signData.player, signData.name, SignHelper.TYPE_SOURCE);
-            targetLocations = plugin.getDatabase().getLocations(signData.player, signData.name, SignHelper.TYPE_TARGET);
-        } catch (SQLException exception) {
-            plugin.getLogger().severe("Unable to get locations from database: " + exception.getMessage());
-        }
-
-        List<String> messages = new ArrayList<>();
-        messages.add(ChatColor.GREEN + "*** Info for this ItemSorter sign ***");
-        messages.add("This sign is owned by " + ChatColor.YELLOW + signData.player);
-        if (sourceLocations != null && targetLocations != null) {
-            messages.add("There are " + ChatColor.YELLOW + (sourceLocations.size() + targetLocations.size()) + ChatColor.RESET + " signs using the name " + ChatColor.YELLOW + signData.name + ChatColor.RESET + " (" + ChatColor.YELLOW + sourceLocations.size() + ChatColor.RESET + " sources and " + ChatColor.YELLOW + targetLocations.size() + ChatColor.RESET + " targets)");
-            if (signData.isSource()) {
-                addMessageForLocations(messages, signLocation, targetLocations);
-            } else if (signData.isTarget()) {
-                addMessageForLocations(messages, signLocation, sourceLocations);
-            }
-        }
-
-        if (signData.isTarget() && signData.persistent) {
-            try {
-                List<String> materialNames = new ArrayList<>();
-                for (Material material : plugin.getDatabase().getPersistentMaterials(signLocation)) {
-                    materialNames.add(material.name().toLowerCase());
-                }
-                Collections.sort(materialNames);
-
-                if (materialNames.isEmpty()) {
-                    messages.add("No persistent items stored yet");
-                } else {
-                    messages.add("Persistent items (" + ChatColor.YELLOW + materialNames.size() + ChatColor.RESET + "): " + ChatColor.YELLOW + String.join(ChatColor.RESET + ", " + ChatColor.YELLOW, materialNames));
-                }
-            } catch (SQLException exception) {
-                plugin.getLogger().severe("Unable to get persistent items from database: " + exception.getMessage());
-            }
-        }
-
-        event.getPlayer().sendMessage(messages.toArray(new String[0]));
-    }
-
-    @EventHandler
-    public void onChunkLoadEvent(ChunkLoadEvent event) {
-        Chunk chunk = event.getChunk();
-        int x = chunk.getX();
-        int z = chunk.getZ();
-
-        for (Location location : plugin.getSignLocations()) {
-            if (location.getBlockX() / 16 == x && location.getBlockZ() / 16 == z) {
-                Inventory inventory = SignHelper.getInventoryFromSignLocation(location);
-                if (inventory != null) {
-                    inventoryHelper.updateInventory(inventory);
-                }
-
-                break;
-            }
-        }
-    }
-
-    @EventHandler
-    public void onInventoryCloseEvent(InventoryCloseEvent event) {
-        Inventory inventory = event.getInventory();
-
-        updatePersistentItems(inventory);
-
-        inventoryHelper.updateInventory(inventory);
-    }
-
-    @EventHandler
-    public void onInventoryMoveItemEvent(InventoryMoveItemEvent event) {
-        Bukkit.getScheduler().scheduleSyncDelayedTask(plugin, () -> {
-            inventoryHelper.updateInventory(event.getSource());
-            inventoryHelper.updateInventory(event.getDestination());
-        }, 1L);
-    }
-
-    @EventHandler
-    public void onInventoryPickupItemEvent(InventoryPickupItemEvent event) {
-        Bukkit.getScheduler().scheduleSyncDelayedTask(plugin, () -> inventoryHelper.updateInventory(event.getInventory()), 1L);
-    }
-
-    @EventHandler
-    public void onInventoryClickEvent(InventoryClickEvent event) {
-        Bukkit.getScheduler().scheduleSyncDelayedTask(plugin, () -> inventoryHelper.updateInventory(event.getInventory()), 1L);
-    }
-
-
-    private static Set<Material> getMaterials(Inventory inventory) {
-        Set<Material> materials = new HashSet<>();
-
-        for (ItemStack stack : inventory.getContents()) {
-            if (stack != null && !stack.getType().isAir()) {
-                materials.add(stack.getType());
-            }
-        }
-
-        return materials;
-    }
-
-    /**
-     * Add the item types currently inside the chest to the persistent item types of its target sign.
-     * Item types are never removed automatically, so taking out the last item does not make the chest forget it.
-     *
-     * @param inventory The inventory a player has used
-     */
-    void updatePersistentItems(Inventory inventory) {
-        Sign sign = SignHelper.getSignForInventory(inventory);
-        if (sign == null) {
-            return;
-        }
-
-        SignData signData = new SignData(sign);
-        if (!signData.isTarget() || !signData.persistent) {
-            return;
-        }
-
-        try {
-            Set<Material> current = getMaterials(inventory);
-            Set<Material> materials = plugin.getDatabase().getPersistentMaterials(sign.getLocation());
-
-            materials.addAll(current);
-
-            plugin.getDatabase().setPersistentMaterials(sign.getLocation(), materials);
-        } catch (SQLException exception) {
-            plugin.getLogger().severe("Unable to update persistent items in database: " + exception.getMessage());
-        }
-    }
-
-    private void addMessageForLocations(List<String> messages, Location signLocation, List<Location> locations) {
-        for (Location location : locations) {
-            Integer distance = LocationUtils.getDistance(signLocation, location);
-
-            if (allowCrossWorldConnections && distance == null) {
-                continue;
-            }
-
-            if (distance == null) {
-                messages.add(ChatColor.RED + "Note: A connected sign is in a different world '" + location.getWorld().getName() + "' and therefore can't be reached!");
-                continue;
-            }
-
-            if (maxDistance > 0 && distance > maxDistance) {
-                messages.add(ChatColor.RED + "Note: Sign at " + location.getX() + ", " + location.getY() + ", " + location.getZ() + " exceeds the maximum distance (" + distance + " > " + maxDistance + " blocks)!");
-            }
+    private void learn(InventoryHolder holder) {
+        if (!(holder instanceof Container c)) return;
+        Block b = c.getBlock();
+        if (!plugin.tasks.owned(b.getWorld(),b.getX(),b.getZ())) return;
+        for (Link l : affected(b)) {
+            Block sign = plugin.tasks.block(l.pos());
+            if (!l.source() && sign!=null && sign.getState(false) instanceof Sign s && new SignData(s).persistent)
+                plugin.inventory.learn(l,plugin.inventory.inventory(b));
         }
     }
 }

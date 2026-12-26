@@ -1,31 +1,33 @@
-name: ${project.name}
-version: ${project.version}
-description: '${project.description}'
-author: Programie
-website: ${project.url}
-api-version: 1.20
+name: JiuJiuItem
+version: '${version}'
+description: 啾啾物品分拣与箱子记忆
+authors: [Programie, JiuJiumc]
+website: https://github.com/JiuJiumc/ItemSorter
+api-version: '26.2'
+folia-supported: true
 main: com.selfcoders.itemsorter.ItemSorter
 commands:
-  itemsorter:
-    description: 'Command for various ItemSorter actions'
-    usage: 'Execute /itemsorter to list available actions'
+  jiujiuitem:
+    aliases: [itemsorter, jjitem, 分拣]
+    description: 查看分拣帮助、管理记忆和解绑
+    usage: /jjitem 帮助
 permissions:
   itemsorter.*:
-    children:
-      - itemsorter.command
-      - itemsorter.create
-      - itemsorter.persistent
-      - itemsorter.destroyAny
     default: op
+    children:
+      itemsorter.command: true
+      itemsorter.create: true
+      itemsorter.persistent: true
+      itemsorter.destroyAny: true
   itemsorter.command:
-    description: 'Allow to execute the /itemsorter command'
+    description: 允许管理员解绑指定分组
     default: op
   itemsorter.create:
-    description: 'Allow to create and destroy your own ItemSorter signs'
+    description: 创建和移除自己的分拣牌
     default: true
   itemsorter.persistent:
-    description: 'Allow to manage the persistent items of your own ItemSorter target signs'
+    description: 管理自己储存箱的记忆
     default: true
   itemsorter.destroyAny:
-    description: 'Allow to destroy any ItemSorter signs (not just your own)'
+    description: 管理他人的分拣牌
     default: op

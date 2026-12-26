@@ -1,0 +1,24 @@
+plugins { id 'java' }
+version = providers.gradleProperty('pluginVersion').getOrElse('1.7.1-dev.1')
+group = 'com.selfcoders'
+java { toolchain.languageVersion = JavaLanguageVersion.of(25) }
+repositories {
+    mavenCentral()
+    maven { url = 'https://repo.papermc.io/repository/maven-public/' }
+}
+dependencies {
+    def api = 'dev.folia:folia-api:26.2.build.7-beta'
+    compileOnly api
+    testImplementation api
+    testImplementation 'org.xerial:sqlite-jdbc:3.49.1.0'
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.12.2'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.12.2'
+}
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+processResources {
+    inputs.property('version', project.version)
+    filesMatching('plugin.yml') { expand(version: project.version) }
+}
+jar { archiveFileName = 'JiuJiuItem.jar'; from('LICENSE') }
+test { useJUnitPlatform() }
+dependencies { testImplementation 'org.mockito:mockito-core:5.23.0' }

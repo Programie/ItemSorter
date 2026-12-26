@@ -1,23 +1,18 @@
-# Whether to allow connections across worlds (i.e. between Nether and Overworld)
+# 啾啾分拣 | 修改后重启生效。只处理已加载且由当前区域拥有的容器。
+# 跨世界连接仅对单线程 Paper 有效，Folia 会跳过不同区域和世界。
 allow-cross-world-connections: false
-
-# Maximum distance between source and target chests (0 = unlimited)
+# 同世界两个容器之间的最大直线距离，0 不限制距离。
 max-distance: 100
-
-# Maximum number of different names per player (0 = unlimited)
-max-names-per-player: 0
-
-# Maximum number of signs per name (0 = unlimited)
-max-signs-per-name: 0
-
-# Whether to allow multiple connected chests per sign (i.e. a 4 x 4 field of barrels where only one of them has a sign)
+# 每人最多创建的分组数，每组最多绑定的牌数。0 表示不设业务上限。
+max-names-per-player: 32
+max-signs-per-name: 64
+# 允许储存牌第四行填写“连箱”，连接六面相邻的同种容器。
 allow-multi-chests: true
-
-# The maximum number of chest blocks used for the multi chest feature (0 = unlimited)
-max-multi-chests-blocks: 0
-
-# Whether to only transfer a single item (true) or the whole stack (false) per interval
+# 每张牌最多查找的容器方块数，0 使用安全上限 256。
+max-multi-chests-blocks: 32
+# true 每次一件，false 每次最多一组，目标满时余量留在原格。
 transfer-single-item-per-interval: true
-
-# Interval (in ticks) at which items are checked and transferred
+# 每个输入箱的最短传输间隔，单位为游戏刻，每秒约 20 刻。
 transfer-interval: 10
+# 每刻最多安排的输入箱数，范围 1 到 64。繁忙时轮流处理。
+sources-per-tick: 8
